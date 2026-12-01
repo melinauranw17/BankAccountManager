@@ -1,174 +1,222 @@
 #include "Bank.h"
-#include "CheckingAccount.h"
-#include "Exceptions.h"
-#include "SavingsAccount.h"
-#include <algorithm>
+
 #include <cmath>
-#include <cstdio>
+#include <iomanip>
+#include <sstream>
+#include <utility>
+
+#include "Admin.h"
+#include "BankException.h"
+#include "CheckingAccount.h"
+#include "SavingsAccount.h"
+#include "Utils.h"
 
 namespace {
-std::string makeId(const std::string& prefix, int n, int width) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%s%0*d", prefix.c_str(), width, n);
-    return buf;
-}
+
+const double DEFAULT_SAVINGS_RATE = 3.0;        // percent per year
+const double DEFAULT_OVERDRAFT_LIMIT = 500.0;
+const std::string::size_type MIN_PASSWORD_LENGTH = 4;
+
+// Checks a text field: not empty and without the file separator '|'.
+std::string requireText(const std::string& value, const std::string& field) {
+    std::string clean = trim(value);
+    if (clean.empty()) {
+        throw InvalidInputException(field + " cannot be empty.");
+    }
+    if (clean.find('|') != std::string::npos) {
+        throw InvalidInputException(field + " cannot contain the '|' character.");
+    }
+    return clean;
 }
 
-int Bank::numericSuffix(const std::string& id, size_t prefixLen) {
-    try { return std::stoi(id.substr(prefixLen)); }
-    catch (const std::exception&) { return 0; }
+void requirePassword(const std::string& password) {
+    if (password.size() < MIN_PASSWORD_LENGTH) {
+        throw InvalidInputException("Password must have at least 4 characters.");
+    }
 }
+
+// "C007" -> 7, "ACC1001" -> 1001
+int numberPart(const std::string& id) {
+    int number = 0;
+    for (std::string::size_type i = 0; i < id.size(); ++i) {
+        if (id[i] >= '0' && id[i] <= '9' && number < 100000000) {
+            number = number * 10 + (id[i] - '0');
+        }
+    }
+    return number;
+}
+
+std::string makeId(const std::string& prefix, int number, int width) {
+    std::ostringstream out;
+    out << prefix << std::setw(width) << std::setfill('0') << number;
+    return out.str();
+}
+
+}  // namespace
+
+Bank::Bank() : nextCustomer_(1), nextAdmin_(1), nextBranch_(1), nextAccount_(1001) {}
 
 std::string Bank::addCustomer(const std::string& name, const std::string& password) {
-    User::validatePassword(password);
+    std::string cleanName = requireText(name, "Name");
+    requirePassword(password);
     std::string id = makeId("C", nextCustomer_, 3);
-    users_[id] = std::make_unique<Customer>(id, name, User::hashPassword(password));
-    ++nextCustomer_;
+    registerUser(std::unique_ptr<User>(
+        new Customer(id, cleanName, User::hashPassword(password))));
     return id;
 }
 
 std::string Bank::addAdmin(const std::string& name, const std::string& password) {
-    User::validatePassword(password);
+    std::string cleanName = requireText(name, "Name");
+    requirePassword(password);
     std::string id = makeId("A", nextAdmin_, 3);
-    users_[id] = std::make_unique<Admin>(id, name, User::hashPassword(password));
-    ++nextAdmin_;
+    registerUser(std::unique_ptr<User>(
+        new Admin(id, cleanName, User::hashPassword(password))));
     return id;
 }
 
 std::string Bank::addBranch(const std::string& name, const std::string& location) {
+    std::string cleanName = requireText(name, "Branch name");
+    std::string cleanLocation = requireText(location, "Branch location");
     std::string id = makeId("B", nextBranch_, 3);
-    branches_.emplace(id, Branch(id, name, location));   // validates the input
-    ++nextBranch_;
+    registerBranch(Branch(id, cleanName, cleanLocation));
     return id;
 }
 
 std::string Bank::openAccount(const std::string& customerId, const std::string& branchId,
-                              AccountType type, double initialDeposit) {
-    Customer& owner = getCustomer(customerId);        // throws if missing
-    Branch& branch = getBranch(branchId);             // throws if missing
-    if (!std::isfinite(initialDeposit) || initialDeposit < 0.0)
-        throw InvalidAmountException();
+                              const std::string& type, double deposit) {
+    Customer& owner = getCustomer(customerId);
+    Branch& branch = getBranch(branchId);
+    if (deposit != 0.0 && !isValidAmount(deposit)) {
+        throw InvalidAmountException("Initial deposit must be 0 or a positive amount.");
+    }
 
-    std::string number = makeId("AC", nextAccount_, 0);
-    std::unique_ptr<Account> acc;
-    if (type == AccountType::Savings) acc = std::make_unique<SavingsAccount>(number, owner, branch);
-    else                              acc = std::make_unique<CheckingAccount>(number, owner, branch);
+    std::string number = makeId("ACC", nextAccount_, 4);
+    std::unique_ptr<Account> account;
+    if (type == "Savings") {
+        account.reset(new SavingsAccount(number, &owner, &branch, 0.0, DEFAULT_SAVINGS_RATE));
+    } else if (type == "Checking") {
+        account.reset(new CheckingAccount(number, &owner, &branch, 0.0, DEFAULT_OVERDRAFT_LIMIT));
+    } else {
+        throw InvalidInputException("Account type must be Savings or Checking.");
+    }
 
-    if (initialDeposit > 0.0) acc->deposit(initialDeposit);
-    owner.addAccount(acc.get());
-    branch.addAccount(acc.get());
-    accounts_[number] = std::move(acc);
-    ++nextAccount_;
+    registerAccount(std::move(account));
+    if (deposit > 0.0) {
+        getAccount(number).deposit(deposit);
+    }
     return number;
 }
 
-void Bank::closeAccount(const std::string& accountNumber) {
-    Account& a = getAccount(accountNumber);
-    if (std::fabs(a.getBalance()) > 0.004)
-        throw BankException("Account can only be closed when its balance is exactly 0.00.");
-    getCustomer(a.getOwnerId()).removeAccount(&a);
-    getBranch(a.getBranchId()).removeAccount(&a);
-    accounts_.erase(accountNumber);
+void Bank::closeAccount(const std::string& number) {
+    Account& account = getAccount(number);
+    if (std::fabs(account.getBalance()) > 0.004) {
+        throw InvalidInputException("Balance must be 0.00 before closing the account "
+                                    "(current balance: " + formatMoney(account.getBalance()) + ").");
+    }
+    account.getOwner()->removeAccount(&account);
+    account.getBranch()->removeAccount(&account);
+    accounts_.erase(number);
 }
 
-User& Bank::getUser(const std::string& id) {
-    auto it = users_.find(id);
-    if (it == users_.end()) throw CustomerNotFoundException(id);
-    return *it->second;
+void Bank::deposit(const std::string& number, double amount) {
+    getAccount(number).deposit(amount);
 }
 
-Customer& Bank::getCustomer(const std::string& id) {
-    auto it = users_.find(id);
-    Customer* c = (it == users_.end()) ? nullptr : dynamic_cast<Customer*>(it->second.get());
-    if (!c) throw CustomerNotFoundException(id);
-    return *c;
+void Bank::withdraw(const std::string& number, double amount) {
+    getAccount(number).withdraw(amount);
 }
 
-const Customer& Bank::getCustomer(const std::string& id) const {
-    auto it = users_.find(id);
-    const Customer* c = (it == users_.end()) ? nullptr : dynamic_cast<const Customer*>(it->second.get());
-    if (!c) throw CustomerNotFoundException(id);
-    return *c;
+void Bank::transfer(const std::string& from, const std::string& to, double amount) {
+    if (from == to) {
+        throw InvalidInputException("Cannot transfer to the same account.");
+    }
+    Account& source = getAccount(from);
+    Account& target = getAccount(to);
+    source.withdraw(amount, "TRANSFER_OUT");   // throws if the amount is invalid or too large
+    target.deposit(amount, "TRANSFER_IN");
 }
 
-Branch& Bank::getBranch(const std::string& id) {
-    auto it = branches_.find(id);
-    if (it == branches_.end()) throw BranchNotFoundException(id);
-    return it->second;
+void Bank::applyMonthEnd() {
+    for (std::map<std::string, std::unique_ptr<Account>>::iterator it = accounts_.begin();
+         it != accounts_.end(); ++it) {
+        Account* account = it->second.get();   // Account* -> the right applyMonthEnd() runs
+        account->applyMonthEnd();
+    }
 }
 
-const Branch& Bank::getBranch(const std::string& id) const {
-    auto it = branches_.find(id);
-    if (it == branches_.end()) throw BranchNotFoundException(id);
+User* Bank::findUser(const std::string& userId) const {
+    std::map<std::string, std::unique_ptr<User>>::const_iterator it = users_.find(userId);
+    if (it == users_.end()) {
+        return nullptr;
+    }
+    return it->second.get();
+}
+
+Customer& Bank::getCustomer(const std::string& customerId) {
+    User* user = findUser(customerId);
+    if (user == nullptr || user->getRole() != "Customer") {
+        throw CustomerNotFoundException("Customer not found: " + customerId);
+    }
+    return *static_cast<Customer*>(user);
+}
+
+Branch& Bank::getBranch(const std::string& branchId) {
+    std::map<std::string, Branch>::iterator it = branches_.find(branchId);
+    if (it == branches_.end()) {
+        throw BranchNotFoundException("Branch not found: " + branchId);
+    }
     return it->second;
 }
 
 Account& Bank::getAccount(const std::string& number) {
-    auto it = accounts_.find(number);
-    if (it == accounts_.end()) throw AccountNotFoundException(number);
+    std::map<std::string, std::unique_ptr<Account>>::iterator it = accounts_.find(number);
+    if (it == accounts_.end()) {
+        throw AccountNotFoundException("Account not found: " + number);
+    }
     return *it->second;
 }
 
-const Account& Bank::getAccount(const std::string& number) const {
-    auto it = accounts_.find(number);
-    if (it == accounts_.end()) throw AccountNotFoundException(number);
-    return *it->second;
-}
+bool Bank::hasUsers() const { return !users_.empty(); }
 
-std::vector<const Customer*> Bank::allCustomers() const {
-    std::vector<const Customer*> result;
-    for (const auto& [id, user] : users_)
-        if (const Customer* c = dynamic_cast<const Customer*>(user.get())) result.push_back(c);
-    return result;
-}
+const std::map<std::string, std::unique_ptr<User>>& Bank::users() const { return users_; }
+const std::map<std::string, Branch>& Bank::branches() const { return branches_; }
+const std::map<std::string, std::unique_ptr<Account>>& Bank::accounts() const { return accounts_; }
 
-const std::vector<Account*>& Bank::accountsOf(const std::string& customerId) const {
-    return getCustomer(customerId).getAccounts();
-}
-
-const std::vector<Account*>& Bank::accountsOfBranch(const std::string& branchId) const {
-    return getBranch(branchId).getAccounts();
-}
-
-void Bank::deposit(const std::string& accountNumber, double amount) {
-    getAccount(accountNumber).deposit(amount);
-}
-
-void Bank::withdraw(const std::string& accountNumber, double amount) {
-    getAccount(accountNumber).withdraw(amount);
-}
-
-void Bank::transfer(const std::string& from, const std::string& to, double amount) {
-    if (from == to) throw InvalidInputException("Cannot transfer to the same account.");
-    Account& src = getAccount(from);
-    Account& dst = getAccount(to);
-    src.withdraw(amount, "TRANSFER_OUT");   // throws before anything changes if it fails
-    dst.deposit(amount, "TRANSFER_IN");
-}
-
-void Bank::applyMonthEnd() {
-    for (auto& [num, acc] : accounts_)
-        acc->applyMonthEnd();                // polymorphic call
-}
-
-void Bank::restoreUser(std::unique_ptr<User> user) {
-    const std::string id = user->getUserId();
-    if (dynamic_cast<Customer*>(user.get()))
-        nextCustomer_ = std::max(nextCustomer_, numericSuffix(id, 1) + 1);
-    else
-        nextAdmin_ = std::max(nextAdmin_, numericSuffix(id, 1) + 1);
+void Bank::registerUser(std::unique_ptr<User> user) {
+    std::string id = user->getUserId();
+    if (users_.find(id) != users_.end()) {
+        throw InvalidInputException("Duplicate user ID: " + id);
+    }
+    int number = numberPart(id);
+    if (user->getRole() == "Admin") {
+        if (number >= nextAdmin_) nextAdmin_ = number + 1;
+    } else {
+        if (number >= nextCustomer_) nextCustomer_ = number + 1;
+    }
     users_[id] = std::move(user);
 }
 
-void Bank::restoreBranch(const Branch& b) {
-    branches_.emplace(b.getId(), b);
-    nextBranch_ = std::max(nextBranch_, numericSuffix(b.getId(), 1) + 1);
+void Bank::registerBranch(const Branch& branch) {
+    std::string id = branch.getId();
+    if (branches_.find(id) != branches_.end()) {
+        throw InvalidInputException("Duplicate branch ID: " + id);
+    }
+    int number = numberPart(id);
+    if (number >= nextBranch_) nextBranch_ = number + 1;
+    branches_.insert(std::make_pair(id, branch));
 }
 
-void Bank::restoreAccount(std::unique_ptr<Account> a) {
-    nextAccount_ = std::max(nextAccount_, numericSuffix(a->getNumber(), 2) + 1);
-    getCustomer(a->getOwnerId()).addAccount(a.get());
-    getBranch(a->getBranchId()).addAccount(a.get());
-    std::string key = a->getNumber();
-    accounts_[key] = std::move(a);
+void Bank::registerAccount(std::unique_ptr<Account> account) {
+    std::string number = account->getNumber();
+    if (accounts_.find(number) != accounts_.end()) {
+        throw InvalidInputException("Duplicate account number: " + number);
+    }
+    int counter = numberPart(number);
+    if (counter >= nextAccount_) nextAccount_ = counter + 1;
+
+    Account* raw = account.get();
+    raw->getOwner()->addAccount(raw);
+    raw->getBranch()->addAccount(raw);
+    accounts_[number] = std::move(account);
 }
+
